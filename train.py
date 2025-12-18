@@ -15,6 +15,8 @@ from random import randint
 from utils.loss_utils import l1_loss, ssim
 from gaussian_renderer import render, network_gui
 import sys
+from torchvision.utils import save_image, make_grid # <<-- save_image 추가
+
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state, get_expon_lr_func
 import uuid
@@ -22,6 +24,7 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
+from utils.loss_utils import l1_loss, ssim, hybrid_loss # <<-- hybrid_loss 추가
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -39,6 +42,31 @@ try:
     SPARSE_ADAM_AVAILABLE = True
 except:
     SPARSE_ADAM_AVAILABLE = False
+
+# --- ▼▼▼ 이 부분을 추가하세요 ▼▼▼ ---
+import numpy as np
+import matplotlib.cm as cm
+import torch.nn.functional as F
+
+def apply_colormap(tensor_gray, cmap='viridis', vmin=None, vmax=None):
+    """단일 채널 텐서에 컬러맵을 적용하여 시각화용 이미지로 변환합니다."""
+    if not isinstance(tensor_gray, torch.Tensor) or tensor_gray.numel() == 0:
+        # 비어 있거나 유효하지 않은 텐서는 검은색 이미지로 반환
+        return torch.zeros(3, tensor_gray.shape[-2] if tensor_gray.ndim >= 2 else 256, tensor_gray.shape[-1] if tensor_gray.ndim >= 2 else 256)
+    
+    tensor_np = tensor_gray.squeeze().cpu().numpy()
+    if vmin is None: vmin = tensor_np.min()
+    if vmax is None: vmax = tensor_np.max()
+    
+    tensor_np = np.clip(tensor_np, vmin, vmax)
+    if vmax > vmin:
+        tensor_np = (tensor_np - vmin) / (vmax - vmin)
+    
+    colormap = cm.get_cmap(cmap)
+    colored_image = colormap(tensor_np)[:, :, :3] # RGBA에서 RGB만 사용
+    
+    return torch.from_numpy(colored_image).permute(2, 0, 1).cuda()
+# --- ▲▲▲ 여기까지 추가 ▲▲▲ ---
 
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
 
@@ -90,11 +118,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         gaussians.update_learning_rate(iteration)
 
-        # Every 1000 its we increase the levels of SH up to a maximum degree
         if iteration % 1000 == 0:
             gaussians.oneupSHdegree()
 
-        # Pick a random Camera
         if not viewpoint_stack:
             viewpoint_stack = scene.getTrainCameras().copy()
             viewpoint_indices = list(range(len(viewpoint_stack)))
@@ -102,28 +128,47 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         viewpoint_cam = viewpoint_stack.pop(rand_idx)
         vind = viewpoint_indices.pop(rand_idx)
 
-        # Render
         if (iteration - 1) == debug_from:
             pipe.debug = True
 
         bg = torch.rand((3), device="cuda") if opt.random_background else background
 
+        # --- ▼▼▼ 여기가 수정된 핵심 로직입니다 (렌더링 및 손실 계산) ▼▼▼ ---
+
+        # 1. render 함수를 한 번만 호출하여 모든 맵을 가져옵니다.
         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE)
-        image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+        image = render_pkg["render"]
+        viewspace_point_tensor, visibility_filter, radii = render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+        uncertainty_map = render_pkg.get("rgb_uncertainty_map")
 
         if viewpoint_cam.alpha_mask is not None:
             alpha_mask = viewpoint_cam.alpha_mask.cuda()
             image *= alpha_mask
 
-        # Loss
+        # 2. Loss 계산
         gt_image = viewpoint_cam.original_image.cuda()
-        Ll1 = l1_loss(image, gt_image)
+        tb_loss_dict = {}
+        
+        # Ll1 변수를 미리 초기화합니다.
+        Ll1 = torch.tensor(0.0, device="cuda")
+
+        # Uncertainty 학습 단계인지 확인
+        if iteration > opt.uncertainty_from_iter and uncertainty_map is not None:
+            main_loss, tb_loss_dict = hybrid_loss(image, gt_image, uncertainty_map, opt.lambda_hybrid)
+            Ll1 = torch.tensor(tb_loss_dict.get("l1_loss_in_hybrid", 0.0), device="cuda")
+        else:
+            main_loss = l1_loss(image, gt_image)
+            Ll1 = main_loss # Ll1에 값을 할당합니다.
+            tb_loss_dict["l1_loss"] = main_loss.item()
+            
+        # SSIM 손실과 최종적으로 결합
         if FUSED_SSIM_AVAILABLE:
             ssim_value = fused_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
         else:
             ssim_value = ssim(image, gt_image)
-
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+        loss = (1.0 - opt.lambda_dssim) * main_loss + opt.lambda_dssim * (1.0 - ssim_value)
+        
+        # --- ▲▲▲ 여기까지가 수정된 핵심 로직입니다 ▲▲▲ ---
 
         # Depth regularization
         Ll1depth_pure = 0.0
@@ -144,7 +189,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         iter_end.record()
 
         with torch.no_grad():
-            # Progress bar
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
             ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
 
@@ -154,15 +198,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            # Log and save
-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
+            # --- ▼▼▼ 여기가 수정된 training_report 함수 호출 부분입니다 ▼▼▼ ---
+            renderArgs = (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp)
+            training_report(tb_writer, iteration, Ll1, loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, renderArgs, dataset.train_test_exp, render_pkg)
+            # --- ▲▲▲ 여기까지 수정 ▲▲▲ ---
+            
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
-            # Densification
             if iteration < opt.densify_until_iter:
-                # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
 
@@ -173,7 +218,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
 
-            # Optimizer step
             if iteration < opt.iterations:
                 gaussians.exposure_optimizer.step()
                 gaussians.exposure_optimizer.zero_grad(set_to_none = True)
@@ -181,9 +225,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     visible = radii > 0
                     gaussians.optimizer.step(visible, radii.shape[0])
                     gaussians.optimizer.zero_grad(set_to_none = True)
+                    torch.cuda.empty_cache()
                 else:
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
+                    torch.cuda.empty_cache()
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
@@ -202,6 +248,13 @@ def prepare_output_and_logger(args):
     os.makedirs(args.model_path, exist_ok = True)
     with open(os.path.join(args.model_path, "cfg_args"), 'w') as cfg_log_f:
         cfg_log_f.write(str(Namespace(**vars(args))))
+        
+    # --- ▼▼▼ 이 부분을 추가하세요 ▼▼▼ ---
+    # 시각화 이미지를 저장할 폴더 생성
+    args.vis_path = os.path.join(args.model_path, "vis")
+    os.makedirs(args.vis_path, exist_ok=True)
+    print(f"Visualization folder: {args.vis_path}")
+    # --- ▲▲▲ 여기까지 추가 ▲▲▲ ---
 
     # Create Tensorboard writer
     tb_writer = None
@@ -211,17 +264,37 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, train_test_exp):
+def training_report(tb_writer, iteration, Ll1, loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, train_test_exp, render_pkg_train):
     if tb_writer:
         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
         tb_writer.add_scalar('iter_time', elapsed, iteration)
 
-    # Report test and samples of training set
     if iteration in testing_iterations:
         torch.cuda.empty_cache()
-        validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()}, 
-                              {'name': 'train', 'cameras' : [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in range(5, 30, 5)]})
+        
+        # --- 학습 뷰 시각화 (PNG 저장 및 Tensorboard) ---
+        gt_image = scene.getTrainCameras()[0].original_image.to("cuda") # 대표 GT 이미지
+        image = torch.clamp(render_pkg_train["render"], 0.0, 1.0)
+        
+        visualization_list = [gt_image, image]
+        if "rgb_uncertainty_map" in render_pkg_train and render_pkg_train["rgb_uncertainty_map"] is not None:
+            u_map = render_pkg_train["rgb_uncertainty_map"]
+            u_map_vis = apply_colormap(u_map, vmax=0.5)
+            visualization_list.append(u_map_vis)
+        
+        grid = make_grid(visualization_list, nrow=3)
+        
+        # PNG 파일로 저장
+        save_path = os.path.join(scene.model_path, "vis", f"{iteration:07d}_train.png")
+        save_image(grid, save_path)
+        
+        # Tensorboard에도 저장
+        if tb_writer:
+             tb_writer.add_image("train_view_output", grid, global_step=iteration)
+
+        # --- 테스트 뷰 평가 (PSNR 계산) ---
+        validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()}, )
 
         for config in validation_configs:
             if config['cameras'] and len(config['cameras']) > 0:
@@ -230,26 +303,22 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                 for idx, viewpoint in enumerate(config['cameras']):
                     image = torch.clamp(renderFunc(viewpoint, scene.gaussians, *renderArgs)["render"], 0.0, 1.0)
                     gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
-                    if train_test_exp:
-                        image = image[..., image.shape[-1] // 2:]
-                        gt_image = gt_image[..., gt_image.shape[-1] // 2:]
-                    if tb_writer and (idx < 5):
-                        tb_writer.add_images(config['name'] + "_view_{}/render".format(viewpoint.image_name), image[None], global_step=iteration)
-                        if iteration == testing_iterations[0]:
-                            tb_writer.add_images(config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name), gt_image[None], global_step=iteration)
+                    
                     l1_test += l1_loss(image, gt_image).mean().double()
                     psnr_test += psnr(image, gt_image).mean().double()
+
                 psnr_test /= len(config['cameras'])
-                l1_test /= len(config['cameras'])          
-                print("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
+                l1_test /= len(config['cameras'])      
+                print(f"\n[ITER {iteration}] Evaluating {config['name']}: L1 {l1_test} PSNR {psnr_test}")
                 if tb_writer:
                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
 
-        if tb_writer:
-            tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
-            tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
-        torch.cuda.empty_cache()
+    if tb_writer:
+        tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
+        tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
+    torch.cuda.empty_cache()
+
 
 if __name__ == "__main__":
     # Set up command line argument parser

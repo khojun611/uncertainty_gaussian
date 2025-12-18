@@ -97,6 +97,12 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
+        # --- ▼▼▼ 이 세 줄을 여기에 추가하세요 ▼▼▼ ---
+        self.uncertainty_lr = 0.01
+        self.uncertainty_from_iter = 1000
+        self.lambda_hybrid = 0.0
+        # --- ▲▲▲ 여기까지 추가 ▲▲▲ ---
+        
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

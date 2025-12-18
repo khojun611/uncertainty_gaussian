@@ -40,6 +40,43 @@ class FusedSSIMMap(torch.autograd.Function):
 def l1_loss(network_output, gt):
     return torch.abs((network_output - gt)).mean()
 
+def hybrid_loss(rendered_image, gt_image, uncertainty_map, lambda_hybrid=0.8):
+    """
+    안정적인 학습을 위해 L1 손실과 NLL(Negative Log-Likelihood) 손실을 결합합니다.
+
+    Args:
+        rendered_image (torch.Tensor): 렌더링된 이미지.
+        gt_image (torch.Tensor): 원본 이미지.
+        uncertainty_map (torch.Tensor): 렌더링된 불확실성(분산) 맵.
+        lambda_hybrid (float): NLL 손실의 가중치. 0.0이면 순수 L1, 1.0이면 순수 NLL.
+
+    Returns:
+        torch.Tensor: 최종 하이브리드 손실 값.
+        dict: 로깅을 위한 개별 손실 값 딕셔너리.
+    """
+    # 안정적인 계산을 위해 작은 epsilon 추가
+    uncertainty_map_stable = uncertainty_map + 1e-8
+    
+    # 1. NLL 손실 계산
+    # NLL = 0.5 * (오차^2 / 분산 + log(분산))
+    l2_error = (rendered_image - gt_image) ** 2
+    nll_loss_map = 0.5 * (l2_error / uncertainty_map_stable**2 + torch.log(uncertainty_map_stable**2))
+    nll = nll_loss_map.mean()
+    
+    # 2. L1 손실 계산
+    l1 = l1_loss(rendered_image, gt_image)
+    
+    # 3. 두 손실을 가중 평균하여 최종 하이브리드 손실 계산
+    final_loss = (1.0 - lambda_hybrid) * l1 + lambda_hybrid * nll
+    
+    # Tensorboard 로깅을 위한 딕셔너리 반환
+    loss_dict = {
+        "l1_loss_in_hybrid": l1.item(),
+        "nll_loss": nll.item()
+    }
+    
+    return final_loss, loss_dict
+
 def l2_loss(network_output, gt):
     return ((network_output - gt) ** 2).mean()
 
